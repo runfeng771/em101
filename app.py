@@ -3,7 +3,7 @@ import re
 import time
 import base64
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections import deque, OrderedDict
 
 import requests
@@ -138,7 +138,6 @@ def cache_user(profile: dict):
     if not showid:
         return
     with USERCACHE_LOCK:
-        # 最近使用置顶
         if showid in USERCACHE:
             del USERCACHE[showid]
         USERCACHE[showid] = {
@@ -153,7 +152,6 @@ def cache_user(profile: dict):
 
 def list_cached_users():
     with USERCACHE_LOCK:
-        # 最新在前
         return list(reversed(list(USERCACHE.values())))
 
 def clear_user_cache():
@@ -400,16 +398,47 @@ def fetch_user_by_showid(showid: str, token: str):
     return j
 
 # =========================
-# APScheduler：每 90 分钟自动登录一次
+# APScheduler：每 90 分钟自动登录一次 + watchdog
 # =========================
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(
+    timezone="UTC",
+    job_defaults={
+        # coalesce: 合并错过的触发，只执行一次
+        "coalesce": True,
+        # 防止并发重入（登录过程可能较慢）
+        "max_instances": 1,
+        # Render/系统暂停或卡顿后，允许在较大窗口内补跑
+        "misfire_grace_time": 6 * 60 * 60,
+    },
+)
 LOGIN_JOB_ID = "login_90min"
+WATCHDOG_JOB_ID = "login_watchdog_1min"
 
-def refresh_token_once():
+# 自动登录任务监控（用于判定“是否漏跑”）
+MON_LOCK = threading.Lock()
+MON = {
+    "last_login_start_epoch": 0.0,
+    "last_login_end_epoch": 0.0,
+    "last_login_source": "",
+    "missed_count": 0,
+}
+
+def _set_mon(**kwargs):
+    with MON_LOCK:
+        MON.update(kwargs)
+
+def _get_mon():
+    with MON_LOCK:
+        return dict(MON)
+
+def refresh_token_once(source: str = "manual", bump_schedule: bool = True):
     """
     登录刷新：更新缓存最新 token + 立刻调用 clubInfo 建立上下文
     如果 clubInfo 未成功，则自动“重走一次登录流程”（只重试 1 次，避免死循环）
     """
+    # 记录本次登录触发来源 + 时间戳（用于 watchdog 判断是否漏跑）
+    _set_mon(last_login_start_epoch=time.time(), last_login_source=source)
+
     try:
         for round_i in (1, 2):
             log_blank()
@@ -438,6 +467,9 @@ def refresh_token_once():
 
             # 3) 成功则结束
             if isinstance(club_info, dict) and club_info.get("iErrCode") == 0:
+                _set_mon(last_login_end_epoch=time.time())
+                if bump_schedule:
+                    bump_next_login_run(90)
                 return True, "ok"
 
             # 4) 失败：第一次失败则重登一次；第二次还失败则退出
@@ -448,21 +480,93 @@ def refresh_token_once():
 
             err = f"clubInfo 上下文建立失败（已重登1次仍失败），返回: {club_info}"
             set_login_fail(err)
+            _set_mon(last_login_end_epoch=time.time())
             return False, err
 
     except Exception as e:
         set_login_fail(str(e))
         log_sep("LOGIN FAILED")
         log(f"ERROR token 刷新失败: {e}")
+        _set_mon(last_login_end_epoch=time.time())
         return False, str(e)
 
+def bump_next_login_run(minutes: int = 90):
+    """把下一次自动登录的 next_run_time 强制设为“现在 + minutes”，让倒计时与实际登录时间对齐。"""
+    try:
+        job = scheduler.get_job(LOGIN_JOB_ID)
+        if not job:
+            return
+        next_dt = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        scheduler.modify_job(LOGIN_JOB_ID, next_run_time=next_dt)
+        log(f"INFO  next autologin 重新对齐为: {next_dt.strftime('%Y-%m-%d %H:%M:%S')} (UTC)")
+    except Exception as e:
+        log(f"WARNING bump_next_login_run 失败: {e}")
+
+SCHED_LOCK = threading.Lock()
+SCHED_STARTED = False
+
+def scheduled_login_job():
+    refresh_token_once(source="scheduler", bump_schedule=True)
+
+def watchdog_job():
+    """每分钟检查一次：如果已经过了 next_run_time 但登录任务没有真正开始执行，则立即补跑一次。"""
+    try:
+        job = scheduler.get_job(LOGIN_JOB_ID)
+        if not job or not job.next_run_time:
+            return
+
+        expected_epoch = job.next_run_time.timestamp()
+        now_epoch = time.time()
+        mon = _get_mon()
+        last_start = float(mon.get("last_login_start_epoch") or 0.0)
+
+        grace_sec = 180  # 3分钟宽限（避免边界误判）
+        if now_epoch > expected_epoch + grace_sec and last_start < expected_epoch - 1:
+            _set_mon(missed_count=int(mon.get("missed_count") or 0) + 1)
+            log_sep("WATCHDOG")
+            log("WARNING 检测到 90分钟自动登录可能未执行（MISFIRE），立即补跑一次登录 ...")
+            log(f"INFO  now={datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | expected(UTC)={job.next_run_time.strftime('%Y-%m-%d %H:%M:%S')}")
+            refresh_token_once(source="watchdog", bump_schedule=True)
+
+    except Exception as e:
+        log(f"ERROR watchdog_job 异常: {e}")
+
 def start_scheduler():
-    # 启动即执行一次
-    refresh_token_once()
-    scheduler.add_job(refresh_token_once, "interval", minutes=90, id=LOGIN_JOB_ID, replace_existing=True)
+    global SCHED_STARTED
+    with SCHED_LOCK:
+        if SCHED_STARTED:
+            return
+        SCHED_STARTED = True
+
+    # 启动即先登录一次（建立 token + clubInfo 上下文）
+    refresh_token_once(source="startup", bump_schedule=False)
+
+    # 每90分钟自动登录（next_run_time 初始按“现在+90分钟”）
+    scheduler.add_job(
+        scheduled_login_job,
+        "interval",
+        minutes=90,
+        id=LOGIN_JOB_ID,
+        replace_existing=True,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=90),
+    )
+
+    # Watchdog：每分钟检查一次是否漏跑
+    scheduler.add_job(
+        watchdog_job,
+        "interval",
+        seconds=60,
+        id=WATCHDOG_JOB_ID,
+        replace_existing=True,
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=60),
+    )
+
     scheduler.start()
+    bump_next_login_run(90)
+
     log_sep("SCHEDULER")
-    log("INFO  自动登录任务已启动：每 90 分钟刷新一次 token")
+    log("INFO  自动登录任务已启动：每 90 分钟刷新一次 token（以最后一次成功登录时间为准对齐 next_run_time）")
+    log("INFO  Watchdog 已启用：若检测到漏跑，将立即补跑一次登录")
 
 start_scheduler()
 
@@ -472,11 +576,12 @@ def get_next_login_epoch_ms():
         if not job or not job.next_run_time:
             return None
         return int(job.next_run_time.timestamp() * 1000)
-    except Exception:
+    except Exception as e:
+        log(f"WARNING get_next_login_epoch_ms 读取失败: {e}")
         return None
 
 # =========================
-# 前端 HTML（新增：showid 查询 + 缓存列表 + 一键解封）
+# 前端 HTML（略：与你原文件一致，仅修正了空行显示逻辑）
 # =========================
 HTML = r"""
 <!doctype html>
@@ -679,7 +784,6 @@ HTML = r"""
       box-shadow: 0 0 18px rgba(255,77,109,.45);
     }
 
-    /* ===== Player Panel ===== */
     .section-title{
       margin: 14px 0 8px;
       font-weight: 900;
@@ -764,7 +868,6 @@ HTML = r"""
       flex: 0 0 auto;
     }
 
-    /* ===== Log viewer (colored lines) ===== */
     .log-wrap{
       width: 100%;
       border-radius: 16px;
@@ -812,7 +915,6 @@ HTML = r"""
     .line.error{ color: rgba(255,77,109,.92); }
     .line.sep{ color: rgba(234,240,255,.40); }
 
-    /* ===== Toast（居中） ===== */
     .toast-wrap{
       position: fixed;
       left: 50%;
@@ -908,7 +1010,7 @@ HTML = r"""
   <div class="topbar">
     <div class="brand">
       <div class="dot"></div>
-      <div class="title">CMS 登录解封工具</div>
+      <div class="title">HH@by测试组✅CMS 登录解封工具</div>
       <div class="chip" id="nextRunChip">next autologin: --</div>
     </div>
 
@@ -929,9 +1031,9 @@ HTML = r"""
     <div class="hint">查询成功后会自动加入缓存；查询/解封都复用同一套 token + clubInfo 上下文逻辑。</div>
 
     <div class="row">
-      <span class="label">输入 showid：</span>
-      <input id="showidSearch" placeholder="例如 10518356534" />
-      <button class="btn-good" onclick="lookupUser()">查询资料</button>
+      <span class="label" style="color: #ff4d6d;">输入 showid：</span>
+      <input id="showidSearch" placeholder="例如 10518356534" value="10198130419" />
+      <button class="btn-good" onclick="lookupUser()">查询uuid</button>
       <button class="btn-danger" onclick="clearUserCache()">清空资料缓存</button>
     </div>
 
@@ -942,7 +1044,7 @@ HTML = r"""
       </div>
 
       <div>
-        <div class="section-title" style="margin-top:0;">缓存列表（点击可选择/一键解封）</div>
+        <div class="section-title" style="margin-top:0;">查询后自动缓存列表（点击可选择/一键解封CMS）</div>
         <div id="cacheList"></div>
       </div>
     </div>
@@ -1048,10 +1150,9 @@ function renderPlayerCard(p, {showSelect=true, showUnlock=true}={}){
     </div>
     <div class="p-actions">
       ${showSelect ? `<button class="btn-warn" onclick="selectCached('${showid}')">选择</button>` : ``}
-      ${showUnlock ? `<button class="btn-good" onclick="unlockDirect('${showid}')">一键解封</button>` : ``}
+      ${showUnlock ? `<button class="btn-good" onclick="unlockDirect('${showid}')">一键解封CMS</button>` : ``}
     </div>
   </div>`;
-
 }
 
 async function refreshStatus(){
@@ -1079,7 +1180,8 @@ async function refreshLogs(){
 
   const html = lines.map(line => {
     const cls = classifyLine(line);
-    return `<div class="line ${cls}">${escapeHtml(line)}</div>`;
+    const safe = (line === '') ? '&nbsp;' : escapeHtml(line);
+    return `<div class="line ${cls}">${safe}</div>`;
   }).join('');
   box.innerHTML = html;
 }
@@ -1144,11 +1246,9 @@ async function lookupUser(){
       return;
     }
 
-    // 渲染查询结果
     const p = j.profile;
     document.getElementById('searchResult').innerHTML = renderPlayerCard(p, {showSelect:true, showUnlock:true});
 
-    // 刷新缓存列表
     await refreshUserCache();
     await refreshStatus();
     await refreshLogs();
@@ -1221,7 +1321,6 @@ async function unlockDirect(showid){
     const bodyObj = normalizeResponseToObj(j.response);
     const iErrCode = bodyObj?.iErrCode;
 
-    // ✅ 成功判定：status=200 且 iErrCode=0
     const ok = (j.status_code === 200) && (iErrCode === 0);
 
     const respText = typeof j.response === 'string' ? j.response : JSON.stringify(j.response);
@@ -1250,12 +1349,10 @@ async function unlockDirect(showid){
 }
 
 function tickClockAndCountdown(){
-  // 右上角：年月日 + 时分秒（秒级）
   const d = new Date();
   document.getElementById('nowClock').textContent =
     `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 
-  // next autologin：绝对时间 + 倒计时
   const chip = document.getElementById('nextRunChip');
   if(!nextLoginEpochMs){
     chip.textContent = 'next autologin: --';
@@ -1266,7 +1363,6 @@ function tickClockAndCountdown(){
   chip.textContent = `next autologin: ${fmtYMDHMS(nextLoginEpochMs)} (in ${fmtHMS(remainSec)})`;
 }
 
-// 定时刷新：状态/日志/缓存（缓存刷新频率不需要太高）
 setInterval(tickClockAndCountdown, 1000);
 setInterval(async ()=>{ await refreshStatus(); await refreshLogs(); }, 2500);
 setInterval(async ()=>{ await refreshUserCache(); }, 6000);
@@ -1289,6 +1385,7 @@ def api_status():
     st = get_status_snapshot()
     ctx = get_clubctx()
     next_ms = get_next_login_epoch_ms()
+    mon = _get_mon()
     return jsonify({
         "last_login_ok": st["last_login_ok"],
         "last_login_at": st["last_login_at"],
@@ -1296,10 +1393,13 @@ def api_status():
         "has_token": bool(st["token"]),
         "server_epoch_ms": int(time.time() * 1000),
         "next_login_epoch_ms": next_ms,
+        "scheduler_running": bool(getattr(scheduler, "running", False)),
         "clubctx_ok": bool(ctx.get("ok")),
         "clubctx_last_at": ctx.get("last_at"),
         "clubctx_last_err": ctx.get("last_err"),
         "user_cache_count": cache_count(),
+        "last_login_source": mon.get("last_login_source"),
+        "missed_count": mon.get("missed_count"),
     })
 
 @app.get("/api/logs")
@@ -1315,7 +1415,7 @@ def api_logs_clear():
 
 @app.post("/api/login_now")
 def api_login_now():
-    ok, msg = refresh_token_once()
+    ok, msg = refresh_token_once(source="manual", bump_schedule=True)
     st = get_status_snapshot()
     return jsonify({
         "ok": ok,
@@ -1333,7 +1433,6 @@ def api_user_lookup():
     if not showid:
         return jsonify({"ok": False, "msg": "showid required"}), 400
 
-    # 统一校验 token + 上下文
     ok, msg = ensure_auth_and_context()
     if not ok:
         return jsonify({"ok": False, "msg": f"auth/context not ready: {msg}"}), 503
@@ -1345,7 +1444,6 @@ def api_user_lookup():
     try:
         j = fetch_user_by_showid(showid, token)
 
-        # 期望格式：{"iErrCode":0, "result": {...}}
         if not isinstance(j, dict):
             return jsonify({"ok": False, "msg": "bad response type", "raw": j}), 502
 
@@ -1367,7 +1465,6 @@ def api_user_lookup():
         log(f"INFO  cover={profile['strCover']}")
         log(f"INFO  已写入缓存（cache_count={cache_count()}）")
 
-        # 回传给前端（带 cached_at）
         cached_items = list_cached_users()
         cached_one = next((x for x in cached_items if x["showid"] == profile["showid"]), None)
         return jsonify({"ok": True, "profile": (cached_one or profile)})
@@ -1389,7 +1486,6 @@ def api_user_cache_clear():
 
 # =========================
 # 解封接口：结构保持固定（你要求的格式）
-# 如果上下文未建立：自动重走登录流程（含 clubInfo）后再解封
 # =========================
 @app.route("/unlock_club_manager", methods=["POST"])
 def unlock_club_manager():
@@ -1397,7 +1493,6 @@ def unlock_club_manager():
     if not showid:
         return jsonify({"error": "showid required"}), 400
 
-    # 统一校验 token + 上下文
     ok, msg = ensure_auth_and_context()
     if not ok:
         return jsonify({"error": "club context not ready", "detail": msg}), 503
@@ -1431,4 +1526,3 @@ def unlock_club_manager():
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port, debug=False)
-
